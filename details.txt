@@ -1,0 +1,9 @@
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+clen ai for vs code + agent 
+
+ .\.venv\Scripts\python.exe -m streamlit run app.py
+
+.\admin
+C0gnet@707
+
