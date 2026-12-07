@@ -31,7 +31,7 @@ from typing import Any, Literal
 
 import anthropic
 import jsonschema
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
 BETA_HEADER = "managed-agents-2026-04-01"
 MAX_FILES_PER_SESSION = 500
@@ -138,6 +138,59 @@ def load_config(env_file: str | Path | None = None) -> tuple[str, str, str]:
         os.getenv("AGENT_ID", "").strip(),
         os.getenv("ENVIRONMENT_ID", "").strip(),
     )
+
+
+def load_scoped_env(
+    env_file: Path,
+    *,
+    prefix: str = "",
+    fallback_env_files: Sequence[Path] = (),
+    inherit_agent_from_fallback: bool = True,
+) -> dict[str, str]:
+    """Load isolated credentials for a tab/workspace without mutating os.environ."""
+    primary: dict[str, str] = {}
+    if env_file.is_file():
+        primary = {
+            k: (v or "").strip()
+            for k, v in dotenv_values(env_file).items()
+            if k
+        }
+
+    fallback: dict[str, str] = {}
+    for candidate in fallback_env_files:
+        if candidate.is_file():
+            fallback = {
+                k: (v or "").strip()
+                for k, v in dotenv_values(candidate).items()
+                if k
+            }
+            break
+
+    def _pick(key: str, *, allow_unprefixed_fallback: bool = True) -> str:
+        if prefix and primary.get(f"{prefix}{key}"):
+            return primary[f"{prefix}{key}"]
+        if primary.get(key):
+            return primary[key]
+        if prefix and fallback.get(f"{prefix}{key}"):
+            return fallback[f"{prefix}{key}"]
+        if prefix and os.getenv(f"{prefix}{key}", "").strip():
+            return os.getenv(f"{prefix}{key}", "").strip()
+        if allow_unprefixed_fallback:
+            if fallback.get(key):
+                return fallback[key]
+            if os.getenv(key, "").strip():
+                return os.getenv(key, "").strip()
+        return ""
+
+    return {
+        "api_key": _pick("ANTHROPIC_API_KEY", allow_unprefixed_fallback=True),
+        "agent_id": _pick("AGENT_ID", allow_unprefixed_fallback=inherit_agent_from_fallback),
+        "environment_id": _pick(
+            "ENVIRONMENT_ID", allow_unprefixed_fallback=inherit_agent_from_fallback
+        ),
+        "model": _pick("ANTHROPIC_MODEL", allow_unprefixed_fallback=True) or DEFAULT_MODEL,
+        "env_source": str(env_file) if env_file.is_file() else "fallback / manual",
+    }
 
 
 def collect_paths(inputs: Sequence[str | Path]) -> list[Path]:
