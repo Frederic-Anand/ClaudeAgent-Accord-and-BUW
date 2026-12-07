@@ -17,17 +17,20 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import mimetypes
 import os
+import re
 import sys
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import anthropic
+import jsonschema
 from dotenv import load_dotenv
 
 BETA_HEADER = "managed-agents-2026-04-01"
@@ -113,6 +116,8 @@ class MessagesRunResult:
     input_tokens: int = 0
     output_tokens: int = 0
     elapsed_seconds: float = 0.0
+    schema_strategy_used: str | None = None
+    validation_errors: list[str] = field(default_factory=list)
 
 
 def load_config(env_file: str | Path | None = None) -> tuple[str, str, str]:
@@ -515,6 +520,68 @@ def load_json_schema(schema_path: str | Path) -> dict[str, Any]:
     return extract_json_schema(raw)
 
 
+def simplify_schema_unions(schema: dict[str, Any]) -> dict[str, Any]:
+    """Collapse multi-type arrays like ['number', 'string'] to 'string' to shrink CFG grammars."""
+
+    def _walk(node: Any) -> Any:
+        if isinstance(node, list):
+            return [_walk(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        updated = {k: _walk(v) for k, v in node.items()}
+        node_type = updated.get("type")
+        if isinstance(node_type, list):
+            updated["type"] = "string" if "string" in node_type else node_type[0]
+        return updated
+
+    return _walk(copy.deepcopy(schema))
+
+
+def validate_against_schema(data: Any, schema: dict[str, Any]) -> list[str]:
+    """Validate parsed JSON data against a JSON Schema, returning error messages."""
+    validator_cls = jsonschema.validators.validator_for(schema)
+    validator_cls.check_schema(schema)
+    validator = validator_cls(schema)
+    errors = sorted(validator.iter_errors(data), key=lambda e: list(e.path))
+    formatted: list[str] = []
+    for err in errors[:20]:
+        loc = ".".join(str(p) for p in err.path) or "<root>"
+        formatted.append(f"{loc}: {err.message}")
+    return formatted
+
+
+def _parse_json_response(text: str) -> Any:
+    """Parse JSON directly or from a fenced ```json code block."""
+    stripped = text.strip()
+    if not stripped:
+        return None
+    try:
+        return json.loads(stripped)
+    except json.JSONDecodeError:
+        pass
+
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", stripped, re.IGNORECASE)
+    if fence_match:
+        try:
+            return json.loads(fence_match.group(1).strip())
+        except json.JSONDecodeError:
+            pass
+
+    start = stripped.find("{")
+    end = stripped.rfind("}")
+    if start != -1 and end > start:
+        try:
+            return json.loads(stripped[start : end + 1])
+        except json.JSONDecodeError:
+            pass
+    return None
+
+
+def _is_grammar_too_large_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "compiled grammar is too large" in msg or "grammar" in msg and "too large" in msg
+
+
 def _read_inputs_as_buffers(
     paths: Sequence[Path] | None,
     buffers: Sequence[UploadBuffer] | None,
@@ -542,13 +609,20 @@ def run_messages_with_schema(
     buffers: Sequence[UploadBuffer] | None = None,
     prompt: str | None = None,
     json_schema: dict[str, Any] | None = None,
+    schema_mode: Literal["auto", "strict", "guided"] = "auto",
+    simplify_unions: bool = False,
     system_prompt: str | None = None,
     max_tokens: int = 16384,
     output_dir: Path | None = None,
     cleanup_uploaded_files: bool = False,
     on_status: Callable[[str], None] | None = None,
 ) -> MessagesRunResult:
-    """Upload documents and call Messages API with output_config.format json_schema."""
+    """Upload documents and call Messages API with output_config.format json_schema.
+
+    When schema_mode='auto' (default), tries native output_config.format first and
+    automatically falls back to guided JSON extraction + local validation if Anthropic
+    returns 'The compiled grammar is too large'.
+    """
     if not api_key:
         raise ValueError("Missing required configuration: ANTHROPIC_API_KEY")
     if not model:
@@ -560,6 +634,13 @@ def run_messages_with_schema(
 
     content_blocks: list[dict[str, Any]] = []
     uploaded_files: list[UploadedFileInfo] = []
+    schema_strategy_used: str | None = None
+    unwrapped_schema = extract_json_schema(json_schema) if json_schema is not None else None
+    effective_schema = (
+        simplify_schema_unions(unwrapped_schema)
+        if unwrapped_schema is not None and simplify_unions
+        else unwrapped_schema
+    )
 
     try:
         for item in items:
@@ -610,29 +691,63 @@ def run_messages_with_schema(
                     )
 
         effective_prompt = (prompt or "").strip() or (
-            DEFAULT_STRUCTURED_PROMPT if json_schema is not None else DEFAULT_PROMPT
+            DEFAULT_STRUCTURED_PROMPT if effective_schema is not None else DEFAULT_PROMPT
         )
-        content_blocks.append({"type": "text", "text": effective_prompt})
 
-        if on_status:
-            on_status(f"Calling Messages API ({model})...")
-
-        request_kwargs: dict[str, Any] = {
-            "model": model,
-            "max_tokens": max_tokens,
-            "messages": [{"role": "user", "content": content_blocks}],
-        }
-        if system_prompt and system_prompt.strip():
-            request_kwargs["system"] = system_prompt.strip()
-        if json_schema is not None:
-            request_kwargs["output_config"] = {
-                "format": {
-                    "type": "json_schema",
-                    "schema": extract_json_schema(json_schema),
-                }
+        def _build_kwargs(use_strict: bool) -> dict[str, Any]:
+            blocks = list(content_blocks)
+            prompt_text = effective_prompt
+            if effective_schema is not None and not use_strict:
+                schema_str = json.dumps(effective_schema, separators=(",", ":"))
+                prompt_text = (
+                    f"{effective_prompt}\n\n"
+                    "Return ONLY a single valid JSON object (no markdown fences or extra text) "
+                    "that strictly conforms to this JSON Schema:\n"
+                    f"{schema_str}"
+                )
+            blocks.append({"type": "text", "text": prompt_text})
+            kwargs: dict[str, Any] = {
+                "model": model,
+                "max_tokens": max_tokens,
+                "messages": [{"role": "user", "content": blocks}],
             }
+            if system_prompt and system_prompt.strip():
+                kwargs["system"] = system_prompt.strip()
+            if effective_schema is not None and use_strict:
+                kwargs["output_config"] = {
+                    "format": {
+                        "type": "json_schema",
+                        "schema": effective_schema,
+                    }
+                }
+            return kwargs
 
-        response = client.messages.create(**request_kwargs)
+        if effective_schema is None:
+            if on_status:
+                on_status(f"Calling Messages API ({model})...")
+            response = client.messages.create(**_build_kwargs(use_strict=False))
+        elif schema_mode == "guided":
+            if on_status:
+                on_status(f"Calling Messages API ({model}, guided JSON schema)...")
+            response = client.messages.create(**_build_kwargs(use_strict=False))
+            schema_strategy_used = "guided_json"
+        else:
+            if on_status:
+                on_status(f"Calling Messages API ({model}, output_config.format)...")
+            try:
+                response = client.messages.create(**_build_kwargs(use_strict=True))
+                schema_strategy_used = "output_config"
+            except anthropic.APIStatusError as exc:
+                if schema_mode == "auto" and exc.status_code == 400 and _is_grammar_too_large_error(exc):
+                    if on_status:
+                        on_status(
+                            "Schema exceeded Anthropic's compiled-grammar size limit; "
+                            "retrying with guided JSON + local schema validation..."
+                        )
+                    response = client.messages.create(**_build_kwargs(use_strict=False))
+                    schema_strategy_used = "guided_json_fallback"
+                else:
+                    raise
     finally:
         if cleanup_uploaded_files:
             for item in uploaded_files:
@@ -647,13 +762,14 @@ def run_messages_with_schema(
         if getattr(block, "type", None) == "text"
     ]
     reply = "".join(text_parts)
+    parsed_json = _parse_json_response(reply)
 
-    parsed_json: Any = None
-    if reply.strip():
-        try:
-            parsed_json = json.loads(reply)
-        except json.JSONDecodeError:
-            parsed_json = None
+    validation_errors: list[str] = []
+    if effective_schema is not None:
+        if parsed_json is None:
+            validation_errors = ["Response was not valid JSON."]
+        else:
+            validation_errors = validate_against_schema(parsed_json, effective_schema)
 
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -676,6 +792,8 @@ def run_messages_with_schema(
         input_tokens=getattr(usage, "input_tokens", 0) or 0,
         output_tokens=getattr(usage, "output_tokens", 0) or 0,
         elapsed_seconds=time.perf_counter() - started,
+        schema_strategy_used=schema_strategy_used,
+        validation_errors=validation_errors,
     )
 
 
@@ -719,6 +837,17 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--schema",
         help="JSON schema file for Messages API structured output (output_config.format)",
+    )
+    parser.add_argument(
+        "--schema-mode",
+        choices=["auto", "strict", "guided"],
+        default="auto",
+        help="Schema enforcement: 'auto' falls back to guided JSON if grammar is too large (default: auto)",
+    )
+    parser.add_argument(
+        "--simplify-schema",
+        action="store_true",
+        help="Collapse multi-type arrays like ['number','string'] to 'string' for smaller grammars",
     )
     parser.add_argument(
         "--model",
@@ -792,6 +921,8 @@ def main() -> None:
                 paths=paths,
                 prompt=prompt,
                 json_schema=schema,
+                schema_mode=args.schema_mode,
+                simplify_unions=args.simplify_schema,
                 max_tokens=args.max_tokens,
                 output_dir=out_dir,
                 cleanup_uploaded_files=args.cleanup_files,
@@ -811,6 +942,14 @@ def main() -> None:
         print(f"Message ID:  {msg_res.message_id}")
         print(f"Model:       {msg_res.model}")
         print(f"Stop reason: {msg_res.stop_reason}")
+        if msg_res.schema_strategy_used:
+            print(f"Schema used: {msg_res.schema_strategy_used}")
+            if msg_res.validation_errors:
+                print(f"Validation:  {len(msg_res.validation_errors)} error(s):")
+                for verr in msg_res.validation_errors:
+                    print(f"  - {verr}")
+            else:
+                print("Validation:  PASSED")
         print(f"Tokens:      in={msg_res.input_tokens}, out={msg_res.output_tokens}")
         print(f"Elapsed:     {msg_res.elapsed_seconds:.1f}s")
         print(f"Saved output:{saved_file}")

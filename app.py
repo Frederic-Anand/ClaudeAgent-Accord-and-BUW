@@ -185,10 +185,32 @@ with st.sidebar:
                 "without adding it to the system prompt."
             ),
         )
+        schema_mode_choice = "auto"
+        simplify_unions = False
         if schema_files and use_output_schema:
             schema_names = [p.name for p in schema_files]
             chosen_schema_name = st.selectbox("Schema file", options=schema_names, index=0)
             selected_schema_path = APP_DIR / chosen_schema_name
+            schema_mode_map = {
+                "Auto (Strict output_config, fallback to guided JSON)": "auto",
+                "Guided JSON + local validation (for large schemas)": "guided",
+                "Strict only (output_config.format)": "strict",
+            }
+            schema_mode_label = st.selectbox(
+                "Schema enforcement",
+                options=list(schema_mode_map.keys()),
+                index=0,
+                help=(
+                    "Auto tries native output_config.format first and falls back to guided JSON "
+                    "+ local validation if Anthropic rejects the schema grammar size."
+                ),
+            )
+            schema_mode_choice = schema_mode_map[schema_mode_label]
+            simplify_unions = st.checkbox(
+                "Simplify multi-type unions (['number', 'string'] -> string)",
+                value=False,
+                help="Reduces compiled grammar size if strict output_config fails due to union types.",
+            )
             try:
                 selected_schema_obj = load_json_schema(selected_schema_path)
                 with st.expander("Preview unwrapped JSON schema"):
@@ -358,8 +380,8 @@ if uploaded_files or (mode == MODE_AGENT and agent_schema_bytes is not None):
 
 if mode == MODE_MESSAGES and selected_schema_path is not None and selected_schema_obj is not None:
     st.info(
-        f"Using **{selected_schema_path.name}** natively via `output_config.format` "
-        "(`type: json_schema`). Not added to the system prompt."
+        f"Using **{selected_schema_path.name}** (mode: `{schema_mode_choice}`). "
+        "Not added to the system prompt."
     )
 
 if mode == MODE_MESSAGES:
@@ -415,6 +437,8 @@ if st.button(button_label, type="primary", disabled=run_disabled, use_container_
                     buffers=buffers,
                     prompt=prompt,
                     json_schema=selected_schema_obj,
+                    schema_mode=schema_mode_choice,  # type: ignore[arg-type]
+                    simplify_unions=simplify_unions,
                     system_prompt=system_prompt,
                     max_tokens=max_tokens,
                     cleanup_uploaded_files=cleanup_files,
@@ -507,6 +531,24 @@ if mode == MODE_MESSAGES:
         c2.metric("Input Tokens", last_msg.input_tokens)
         c3.metric("Output Tokens", last_msg.output_tokens)
         c4.metric("Elapsed", f"{last_msg.elapsed_seconds:.1f}s")
+
+        if last_msg.schema_strategy_used:
+            strategy_labels = {
+                "output_config": "Strict `output_config.format`",
+                "guided_json_fallback": "Guided JSON fallback (schema exceeded Anthropic grammar limit)",
+                "guided_json": "Guided JSON + local validation",
+            }
+            label = strategy_labels.get(
+                last_msg.schema_strategy_used, last_msg.schema_strategy_used
+            )
+            if last_msg.validation_errors:
+                st.warning(
+                    f"Strategy: {label} — Schema validation found {len(last_msg.validation_errors)} issue(s):"
+                )
+                for verr in last_msg.validation_errors:
+                    st.write(f"- `{verr}`")
+            else:
+                st.success(f"Strategy: {label} — Schema validation passed.")
 
         if last_msg.parsed_json is not None:
             formatted_json = json.dumps(last_msg.parsed_json, indent=2, ensure_ascii=False)
