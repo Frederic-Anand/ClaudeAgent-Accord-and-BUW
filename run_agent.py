@@ -26,6 +26,8 @@ import sys
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
@@ -101,6 +103,68 @@ class AgentRunResult:
     tool_events: list[str] = field(default_factory=list)
     stop_reason: str | None = None
     elapsed_seconds: float = 0.0
+    cost_usd: float | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+
+@dataclass(slots=True)
+class AgentSessionSummary:
+    """Usage and cost summary for one Managed Agent session."""
+
+    session_id: str
+    title: str
+    status: str
+    archived: bool
+    created_at: datetime | None
+    updated_at: datetime | None
+    agent_version: int | None
+    cost_minor_units: int | None
+    cost_usd: float | None
+    currency: str
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+    cache_creation_tokens: int
+    active_seconds: float
+    duration_seconds: float
+
+
+@dataclass(slots=True)
+class AgentInsights:
+    """Agent configuration metadata and aggregated session cost/usage insights."""
+
+    agent_id: str
+    name: str
+    version: int | None
+    description: str
+    model_id: str
+    effort: str | None
+    speed: str | None
+    inference_geo: str | None
+    created_at: datetime | None
+    updated_at: datetime | None
+    archived_at: datetime | None
+    tools: list[str] = field(default_factory=list)
+    skills: list[str] = field(default_factory=list)
+    mcp_servers: list[str] = field(default_factory=list)
+    system_prompt_length: int = 0
+    total_cost_minor_units: int = 0
+    total_cost_usd: float = 0.0
+    currency: str = "USD"
+    total_sessions: int = 0
+    active_sessions: int = 0
+    archived_sessions: int = 0
+    sessions_with_cost: int = 0
+    total_input_tokens: int = 0
+    total_output_tokens: int = 0
+    total_cache_read_tokens: int = 0
+    total_cache_creation_tokens: int = 0
+    total_active_seconds: float = 0.0
+    total_duration_seconds: float = 0.0
+    web_search_requests: int = 0
+    web_fetch_requests: int = 0
+    sessions: list[AgentSessionSummary] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -478,6 +542,9 @@ def run_agent_with_uploads(
 
     effective_prompt = (prompt or "").strip() or DEFAULT_PROMPT
     output_files: list[DownloadedOutput] = []
+    session_cost_usd: float | None = None
+    session_input_tokens = 0
+    session_output_tokens = 0
 
     try:
         reply, tool_events, stop_reason = _stream_session_turn(
@@ -501,10 +568,22 @@ def run_agent_with_uploads(
             out_dir=output_dir,
             on_status=on_status,
         )
+
+        try:
+            refreshed = client.beta.sessions.retrieve(session.id)
+            usage = getattr(refreshed, "usage", None)
+            if usage is not None:
+                session_input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
+                session_output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
+                list_cost = getattr(usage, "list_cost", None)
+                if list_cost is not None and getattr(list_cost, "amount", None) is not None:
+                    session_cost_usd = float(Decimal(str(list_cost.amount)) / Decimal(100))
+        except Exception:
+            pass
     finally:
         if not keep_session:
             try:
-                client.beta.sessions.delete(session.id)
+                client.beta.sessions.archive(session.id)
             except Exception:
                 pass
         if cleanup_uploaded_files:
@@ -522,6 +601,9 @@ def run_agent_with_uploads(
         tool_events=tool_events,
         stop_reason=stop_reason,
         elapsed_seconds=time.perf_counter() - started,
+        cost_usd=session_cost_usd,
+        input_tokens=session_input_tokens,
+        output_tokens=session_output_tokens,
     )
 
 
@@ -555,6 +637,159 @@ def get_agent_model(api_key: str, agent_id: str) -> str | None:
     agent = client.beta.agents.retrieve(agent_id)
     model_cfg = getattr(agent, "model", None)
     return getattr(model_cfg, "id", None)
+
+
+def _describe_agent_tool(tool: Any) -> str:
+    t_type = getattr(tool, "type", "unknown")
+    name = getattr(tool, "name", None) or getattr(tool, "mcp_server_name", None)
+    return f"{t_type}:{name}" if name else str(t_type)
+
+
+def _describe_agent_skill(skill: Any) -> str:
+    s_type = getattr(skill, "type", "skill")
+    skill_id = getattr(skill, "skill_id", None) or getattr(skill, "name", None)
+    return f"{skill_id} ({s_type})" if skill_id else str(s_type)
+
+
+def fetch_agent_insights(api_key: str, agent_id: str) -> AgentInsights:
+    """Retrieve agent metadata and aggregate cost/usage across all sessions for agent_id."""
+    if not api_key or not agent_id:
+        raise ValueError("Both ANTHROPIC_API_KEY and AGENT_ID are required.")
+
+    client = anthropic.Anthropic(api_key=api_key)
+    agent = client.beta.agents.retrieve(agent_id)
+    model_cfg = getattr(agent, "model", None)
+
+    tools = [_describe_agent_tool(t) for t in (getattr(agent, "tools", None) or [])]
+    skills = [_describe_agent_skill(s) for s in (getattr(agent, "skills", None) or [])]
+    mcp_servers = [
+        f"{getattr(m, 'name', 'mcp')} ({getattr(m, 'url', '')})"
+        for m in (getattr(agent, "mcp_servers", None) or [])
+    ]
+
+    total_minor = 0
+    currency = "USD"
+    active_count = 0
+    archived_count = 0
+    sessions_with_cost = 0
+    total_input = 0
+    total_output = 0
+    total_cache_read = 0
+    total_cache_create = 0
+    total_active_secs = 0.0
+    total_duration_secs = 0.0
+    web_search = 0
+    web_fetch = 0
+    summaries: list[AgentSessionSummary] = []
+
+    for sess in client.beta.sessions.list(
+        agent_id=agent_id, include_archived=True, limit=100, order="desc"
+    ):
+        is_archived = getattr(sess, "archived_at", None) is not None
+        if is_archived:
+            archived_count += 1
+        else:
+            active_count += 1
+
+        usage = getattr(sess, "usage", None)
+        stats = getattr(sess, "stats", None)
+        s_in = int(getattr(usage, "input_tokens", 0) or 0)
+        s_out = int(getattr(usage, "output_tokens", 0) or 0)
+        s_cache_read = int(getattr(usage, "cache_read_input_tokens", 0) or 0)
+
+        cache_creation = getattr(usage, "cache_creation", None)
+        s_cache_create = int(
+            (getattr(cache_creation, "ephemeral_1h_input_tokens", 0) or 0)
+            + (getattr(cache_creation, "ephemeral_5m_input_tokens", 0) or 0)
+        )
+
+        s_active = float(
+            getattr(usage, "active_seconds", None)
+            or getattr(stats, "active_seconds", 0.0)
+            or 0.0
+        )
+        s_duration = float(getattr(stats, "duration_seconds", 0.0) or 0.0)
+
+        srv_tools = getattr(usage, "server_tool_use", None)
+        if srv_tools is not None:
+            web_search += int(getattr(srv_tools, "web_search_requests", 0) or 0)
+            web_fetch += int(getattr(srv_tools, "web_fetch_requests", 0) or 0)
+
+        list_cost = getattr(usage, "list_cost", None)
+        s_minor: int | None = None
+        s_usd: float | None = None
+        s_curr = currency
+        if list_cost is not None and getattr(list_cost, "amount", None) is not None:
+            s_minor = int(list_cost.amount)
+            s_curr = str(getattr(list_cost, "currency", currency) or currency)
+            currency = s_curr
+            s_usd = float(Decimal(s_minor) / Decimal(100))
+            total_minor += s_minor
+            sessions_with_cost += 1
+
+        total_input += s_in
+        total_output += s_out
+        total_cache_read += s_cache_read
+        total_cache_create += s_cache_create
+        total_active_secs += s_active
+        total_duration_secs += s_duration
+
+        sess_agent = getattr(sess, "agent", None)
+        summaries.append(
+            AgentSessionSummary(
+                session_id=sess.id,
+                title=getattr(sess, "title", None) or "",
+                status=str(getattr(sess, "status", "unknown")),
+                archived=is_archived,
+                created_at=getattr(sess, "created_at", None),
+                updated_at=getattr(sess, "updated_at", None),
+                agent_version=getattr(sess_agent, "version", None),
+                cost_minor_units=s_minor,
+                cost_usd=s_usd,
+                currency=s_curr,
+                input_tokens=s_in,
+                output_tokens=s_out,
+                cache_read_tokens=s_cache_read,
+                cache_creation_tokens=s_cache_create,
+                active_seconds=s_active,
+                duration_seconds=s_duration,
+            )
+        )
+
+    total_usd = float(Decimal(total_minor) / Decimal(100))
+    return AgentInsights(
+        agent_id=agent.id,
+        name=agent.name,
+        version=getattr(agent, "version", None),
+        description=getattr(agent, "description", None) or "",
+        model_id=str(getattr(model_cfg, "id", "") or ""),
+        effort=getattr(model_cfg, "effort", None),
+        speed=getattr(model_cfg, "speed", None),
+        inference_geo=getattr(model_cfg, "inference_geo", None),
+        created_at=getattr(agent, "created_at", None),
+        updated_at=getattr(agent, "updated_at", None),
+        archived_at=getattr(agent, "archived_at", None),
+        tools=tools,
+        skills=skills,
+        mcp_servers=mcp_servers,
+        system_prompt_length=len(getattr(agent, "system", None) or ""),
+        total_cost_minor_units=total_minor,
+        total_cost_usd=total_usd,
+        currency=currency,
+        total_sessions=len(summaries),
+        active_sessions=active_count,
+        archived_sessions=archived_count,
+        sessions_with_cost=sessions_with_cost,
+        total_input_tokens=total_input,
+        total_output_tokens=total_output,
+        total_cache_read_tokens=total_cache_read,
+        total_cache_creation_tokens=total_cache_create,
+        total_active_seconds=total_active_secs,
+        total_duration_seconds=total_duration_secs,
+        web_search_requests=web_search,
+        web_fetch_requests=web_fetch,
+        sessions=summaries,
+    )
 
 
 def extract_json_schema(raw_payload: dict[str, Any]) -> dict[str, Any]:
@@ -922,6 +1157,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="List available environments in your Claude Console and exit",
     )
+    parser.add_argument(
+        "--agent-insights",
+        action="store_true",
+        help="Display agent metadata and total cost/usage across sessions for AGENT_ID",
+    )
     return parser
 
 
@@ -933,7 +1173,7 @@ def main() -> None:
     agent_id = args.agent_id or env_agent_id
     environment_id = args.environment_id or env_environment_id
 
-    if args.list_agents or args.list_environments:
+    if args.list_agents or args.list_environments or args.agent_insights:
         if not api_key:
             sys.exit("Error: ANTHROPIC_API_KEY must be set in .env or environment.")
         if args.list_agents:
@@ -944,6 +1184,21 @@ def main() -> None:
             print("Available Environments:")
             for env in list_environments(api_key):
                 print(f"  - {env['id']}  ({env['name']})")
+        if args.agent_insights:
+            if not agent_id:
+                sys.exit("Error: AGENT_ID must be set in .env or via --agent-id.")
+            info = fetch_agent_insights(api_key, agent_id)
+            print(f"Agent: {info.name} ({info.agent_id}, v{info.version})")
+            print(f"Model: {info.model_id}")
+            print(f"Total Cost ({info.currency}): ${info.total_cost_usd:.2f}")
+            print(
+                f"Sessions: {info.total_sessions} "
+                f"(active={info.active_sessions}, archived={info.archived_sessions})"
+            )
+            print(
+                f"Tokens: in={info.total_input_tokens:,}, out={info.total_output_tokens:,}, "
+                f"cache_read={info.total_cache_read_tokens:,}"
+            )
         return
 
     if not args.files:

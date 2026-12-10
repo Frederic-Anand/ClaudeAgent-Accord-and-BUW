@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import json
+import zipfile
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -10,8 +12,11 @@ import streamlit as st
 
 from run_agent import (
     DEFAULT_MODEL,
+    AgentInsights,
     AgentRunResult,
+    DownloadedOutput,
     MessagesRunResult,
+    fetch_agent_insights,
     get_agent_model,
     list_agents,
     list_environments,
@@ -37,6 +42,27 @@ def format_size(size_bytes: int) -> str:
     return f"{size_bytes / (1024 * 1024):.2f} MB"
 
 
+def _env_signature(env_file: Path, fallback_env_files: Sequence[Path]) -> tuple[tuple[str, int], ...]:
+    sig: list[tuple[str, int]] = []
+    for path in (env_file, *fallback_env_files):
+        mtime = path.stat().st_mtime_ns if path.is_file() else 0
+        sig.append((str(path), mtime))
+    return tuple(sig)
+
+
+def _apply_env_values(prefix: str, cfg: dict[str, str]) -> None:
+    values = {
+        "api_key": cfg["api_key"],
+        "agent_id": cfg["agent_id"],
+        "environment_id": cfg["environment_id"],
+        "model_id": cfg["model"] or DEFAULT_MODEL,
+    }
+    for field_name, val in values.items():
+        st.session_state[f"{prefix}_val_{field_name}"] = val
+        st.session_state[f"{prefix}_{field_name}"] = val
+    st.session_state[f"{prefix}_env_source"] = cfg["env_source"]
+
+
 def init_tab_env_state(
     prefix: str,
     *,
@@ -45,21 +71,26 @@ def init_tab_env_state(
     fallback_env_files: Sequence[Path] = (),
     inherit_agent_from_fallback: bool = True,
 ) -> None:
-    """Initialize isolated session_state credentials for a tab."""
-    loaded_flag = f"{prefix}_config_loaded"
-    if loaded_flag not in st.session_state:
+    """Initialize isolated session_state credentials for a tab, auto-reloading if .env changes."""
+    sig_key = f"{prefix}_env_signature"
+    current_sig = _env_signature(env_file, fallback_env_files)
+    if st.session_state.get(sig_key) != current_sig:
         cfg = load_scoped_env(
             env_file,
             prefix=env_prefix,
             fallback_env_files=fallback_env_files,
             inherit_agent_from_fallback=inherit_agent_from_fallback,
         )
-        st.session_state[f"{prefix}_api_key"] = cfg["api_key"]
-        st.session_state[f"{prefix}_agent_id"] = cfg["agent_id"]
-        st.session_state[f"{prefix}_environment_id"] = cfg["environment_id"]
-        st.session_state[f"{prefix}_model_id"] = cfg["model"] or DEFAULT_MODEL
-        st.session_state[f"{prefix}_env_source"] = cfg["env_source"]
-        st.session_state[loaded_flag] = True
+        _apply_env_values(prefix, cfg)
+        st.session_state[sig_key] = current_sig
+    else:
+        # Restore any widget keys that Streamlit garbage-collected while hidden in another mode.
+        for field_name in ("api_key", "agent_id", "environment_id", "model_id"):
+            widget_key = f"{prefix}_{field_name}"
+            if widget_key not in st.session_state:
+                st.session_state[widget_key] = st.session_state.get(
+                    f"{prefix}_val_{field_name}", ""
+                )
 
     st.session_state.setdefault(f"{prefix}_agents_catalog", [])
     st.session_state.setdefault(f"{prefix}_envs_catalog", [])
@@ -93,10 +124,7 @@ def render_env_credentials_panel(
                 fallback_env_files=fallback_env_files,
                 inherit_agent_from_fallback=inherit_agent_from_fallback,
             )
-            st.session_state[f"{prefix}_api_key"] = cfg["api_key"]
-            st.session_state[f"{prefix}_agent_id"] = cfg["agent_id"]
-            st.session_state[f"{prefix}_environment_id"] = cfg["environment_id"]
-            st.session_state[f"{prefix}_model_id"] = cfg["model"] or DEFAULT_MODEL
+            _apply_env_values(prefix, cfg)
             st.success(f"Reloaded credentials for {prefix.upper()}.")
 
         api_key = st.text_input(
@@ -104,10 +132,11 @@ def render_env_credentials_panel(
             key=f"{prefix}_api_key",
             type="password",
         )
+        st.session_state[f"{prefix}_val_api_key"] = api_key
 
-        agent_id = st.session_state.get(f"{prefix}_agent_id", "")
-        environment_id = st.session_state.get(f"{prefix}_environment_id", "")
-        model_id = st.session_state.get(f"{prefix}_model_id", DEFAULT_MODEL)
+        agent_id = st.session_state.get(f"{prefix}_val_agent_id", "")
+        environment_id = st.session_state.get(f"{prefix}_val_environment_id", "")
+        model_id = st.session_state.get(f"{prefix}_val_model_id", DEFAULT_MODEL)
 
         if show_agent_fields:
             if st.button(
@@ -141,6 +170,7 @@ def render_env_credentials_panel(
                     if picked != "(Keep manual ID)":
                         st.session_state[f"{prefix}_agent_id"] = agent_opts[picked]
                 agent_id = st.text_input("AGENT_ID", key=f"{prefix}_agent_id")
+                st.session_state[f"{prefix}_val_agent_id"] = agent_id
 
             with c_e:
                 envs_cat = st.session_state[f"{prefix}_envs_catalog"]
@@ -154,6 +184,7 @@ def render_env_credentials_panel(
                     if picked_env != "(Keep manual ID)":
                         st.session_state[f"{prefix}_environment_id"] = env_opts[picked_env]
                 environment_id = st.text_input("ENVIRONMENT_ID", key=f"{prefix}_environment_id")
+                st.session_state[f"{prefix}_val_environment_id"] = environment_id
 
         if show_model_fields:
             col_m1, col_m2 = st.columns(2)
@@ -172,7 +203,8 @@ def render_env_credentials_panel(
                 except Exception as exc:
                     st.error(f"Could not fetch models: {exc}")
 
-            has_agent = bool(st.session_state.get(f"{prefix}_agent_id", "").strip())
+            saved_agent_id = st.session_state.get(f"{prefix}_val_agent_id", "").strip()
+            has_agent = bool(saved_agent_id)
             if col_m2.button(
                 "Use Agent's Model",
                 key=f"{prefix}_use_agent_model",
@@ -180,11 +212,10 @@ def render_env_credentials_panel(
                 use_container_width=True,
             ):
                 try:
-                    detected = get_agent_model(
-                        api_key.strip(), st.session_state[f"{prefix}_agent_id"].strip()
-                    )
+                    detected = get_agent_model(api_key.strip(), saved_agent_id)
                     if detected:
                         st.session_state[f"{prefix}_model_id"] = detected
+                        st.session_state[f"{prefix}_val_model_id"] = detected
                         st.success(f"Using {detected}")
                     else:
                         st.warning("Could not read model ID from agent.")
@@ -210,6 +241,7 @@ def render_env_credentials_panel(
                 st.session_state[f"{prefix}_model_id"] = chosen_model
 
             model_id = st.text_input("Model ID", key=f"{prefix}_model_id")
+            st.session_state[f"{prefix}_val_model_id"] = model_id
 
     return {
         "api_key": api_key.strip(),
@@ -289,6 +321,24 @@ def render_messages_result(
                 )
 
 
+def _build_outputs_zip(output_files: Sequence[DownloadedOutput]) -> bytes:
+    """Bundle generated output files into an in-memory ZIP archive."""
+    buf = io.BytesIO()
+    seen: dict[str, int] = {}
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for out in output_files:
+            name = Path(out.filename).name or "output"
+            if name in seen:
+                seen[name] += 1
+                p = Path(name)
+                arcname = f"{p.stem}_{seen[name]}{p.suffix}"
+            else:
+                seen[name] = 0
+                arcname = name
+            zf.writestr(arcname, out.data)
+    return buf.getvalue()
+
+
 def render_agent_result(
     prefix: str,
     result: AgentRunResult,
@@ -299,10 +349,14 @@ def render_agent_result(
     st.divider()
     st.subheader("Agent Output")
 
-    c1, c2, c3 = st.columns(3)
+    c1, c2, c3, c4 = st.columns(4)
     c1.metric("Uploaded Documents", len(result.uploaded_files))
     c2.metric("Output Files", len(result.output_files))
     c3.metric("Elapsed Time", f"{result.elapsed_seconds:.1f}s")
+    c4.metric(
+        "Session Cost",
+        f"${result.cost_usd:.2f}" if result.cost_usd is not None else "N/A",
+    )
 
     if result.reply:
         st.markdown(result.reply)
@@ -317,7 +371,16 @@ def render_agent_result(
         st.info("The agent returned no text message.")
 
     if result.output_files:
-        st.subheader("Generated Output Files")
+        head_l, head_r = st.columns([3, 1])
+        head_l.subheader("Generated Output Files")
+        head_r.download_button(
+            label="Download All (.zip)",
+            data=_build_outputs_zip(result.output_files),
+            file_name=f"{prefix}_outputs.zip",
+            mime="application/zip",
+            key=f"{prefix}_dl_all_{result.session_id}",
+            use_container_width=True,
+        )
         for out in result.output_files:
             col_l, col_r = st.columns([3, 1])
             col_l.write(f"**{out.filename}** ({format_size(out.size_bytes)})")
@@ -358,3 +421,172 @@ def render_agent_result(
             st.write("**Tool events:**")
             for ev in result.tool_events:
                 st.write(f"- `{ev}`")
+
+
+def _format_dt(dt: object) -> str:
+    if dt is None:
+        return "—"
+    try:
+        return dt.strftime("%Y-%m-%d %H:%M UTC")  # type: ignore[attr-defined]
+    except Exception:
+        return str(dt)
+
+
+def render_agent_insights_panel(insights: AgentInsights) -> None:
+    """Render total spend, metadata, and session insights for a Managed Agent."""
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric(
+        f"Total Cost ({insights.currency})",
+        f"${insights.total_cost_usd:.2f}",
+        help=f"{insights.sessions_with_cost} of {insights.total_sessions} session(s) reported list_cost.",
+    )
+    k2.metric(
+        "Sessions",
+        insights.total_sessions,
+        delta=f"{insights.active_sessions} active / {insights.archived_sessions} archived",
+        delta_color="off",
+    )
+    total_tokens = (
+        insights.total_input_tokens
+        + insights.total_output_tokens
+        + insights.total_cache_read_tokens
+        + insights.total_cache_creation_tokens
+    )
+    k3.metric(
+        "Total Tokens",
+        f"{total_tokens:,}",
+        help=(
+            f"Input: {insights.total_input_tokens:,} | Output: {insights.total_output_tokens:,} | "
+            f"Cache read: {insights.total_cache_read_tokens:,} | "
+            f"Cache write: {insights.total_cache_creation_tokens:,}"
+        ),
+    )
+    k4.metric(
+        "Active Compute",
+        f"{insights.total_active_seconds:.1f}s",
+        help=f"Total elapsed session duration: {insights.total_duration_seconds:.1f}s",
+    )
+
+    st.subheader("Agent Information")
+    info_col1, info_col2 = st.columns(2)
+    with info_col1:
+        st.write(f"**Name:** {insights.name}")
+        st.write(f"**Agent ID:** `{insights.agent_id}`")
+        st.write(f"**Version:** `v{insights.version}`")
+        status_label = "Archived" if insights.archived_at else "Active"
+        st.write(f"**Status:** {status_label}")
+        if insights.description:
+            st.write(f"**Description:** {insights.description}")
+    with info_col2:
+        st.write(f"**Model:** `{insights.model_id or '—'}`")
+        st.write(
+            f"**Model Config:** effort=`{insights.effort or 'default'}`, "
+            f"speed=`{insights.speed or 'standard'}`"
+            + (f", geo=`{insights.inference_geo}`" if insights.inference_geo else "")
+        )
+        st.write(f"**Created:** {_format_dt(insights.created_at)}")
+        st.write(f"**Last Updated:** {_format_dt(insights.updated_at)}")
+        st.write(f"**System Prompt Size:** {insights.system_prompt_length:,} chars")
+
+    c_t, c_s, c_m = st.columns(3)
+    with c_t:
+        st.write(f"**Tools ({len(insights.tools)})**")
+        if insights.tools:
+            for item in insights.tools:
+                st.write(f"- `{item}`")
+        else:
+            st.caption("None configured")
+    with c_s:
+        st.write(f"**Skills ({len(insights.skills)})**")
+        if insights.skills:
+            for item in insights.skills:
+                st.write(f"- `{item}`")
+        else:
+            st.caption("None configured")
+    with c_m:
+        st.write(f"**MCP Servers ({len(insights.mcp_servers)})**")
+        if insights.mcp_servers:
+            for item in insights.mcp_servers:
+                st.write(f"- `{item}`")
+        else:
+            st.caption("None configured")
+
+    t1, t2, t3, t4 = st.columns(4)
+    t1.metric("Input Tokens", f"{insights.total_input_tokens:,}")
+    t2.metric("Output Tokens", f"{insights.total_output_tokens:,}")
+    t3.metric("Cache Read Tokens", f"{insights.total_cache_read_tokens:,}")
+    t4.metric(
+        "Server Web Calls",
+        insights.web_search_requests + insights.web_fetch_requests,
+        help=(
+            f"web_search: {insights.web_search_requests}, "
+            f"web_fetch: {insights.web_fetch_requests}"
+        ),
+    )
+
+    if insights.sessions:
+        st.subheader("Session Breakdown")
+        header = (
+            "| Session ID | Title | Status | Cost (USD) | Input | Output | Cache Read | Active (s) | Ver | Created |\n"
+            "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |"
+        )
+        lines = [header]
+        for s in insights.sessions:
+            safe_title = (s.title or "(untitled)").replace("|", "\\|")
+            cost_str = f"${s.cost_usd:.2f}" if s.cost_usd is not None else "—"
+            status_str = "archived" if s.archived else s.status
+            ver_str = f"v{s.agent_version}" if s.agent_version is not None else "—"
+            lines.append(
+                f"| `{s.session_id}` | {safe_title} | {status_str} | {cost_str} | "
+                f"{s.input_tokens:,} | {s.output_tokens:,} | {s.cache_read_tokens:,} | "
+                f"{s.active_seconds:.1f} | {ver_str} | {_format_dt(s.created_at)} |"
+            )
+        st.markdown("\n".join(lines))
+
+        cost_sessions = [s for s in reversed(insights.sessions) if s.cost_usd is not None]
+        if cost_sessions:
+            max_cost = max((s.cost_usd or 0.0) for s in cost_sessions) or 1.0
+            with st.expander("Cost per session (chronological)", expanded=False):
+                for s in cost_sessions:
+                    val = s.cost_usd or 0.0
+                    ratio = min(max(val / max_cost, 0.0), 1.0)
+                    st.progress(
+                        ratio,
+                        text=f"{s.session_id} ({s.title or 'untitled'}): ${val:.2f}",
+                    )
+    else:
+        st.info("No active or archived sessions found for this Agent ID.")
+
+    st.caption(
+        "Totals sum `usage.list_cost` across all active and archived sessions returned by "
+        "`sessions.list(agent_id=..., include_archived=True)`. Previously deleted sessions "
+        "are excluded by the API; new runs are archived so their spend remains tracked."
+    )
+
+
+def render_agent_insights_expander(prefix: str, *, api_key: str, agent_id: str) -> None:
+    """Compact Agent Cost & Insights expander usable inside standalone ACORD/BUW tabs."""
+    with st.expander("Agent Cost & Insights (from .env AGENT_ID)", expanded=False):
+        if not api_key.strip() or not agent_id.strip():
+            st.info("Set `ANTHROPIC_API_KEY` and `AGENT_ID` to view agent cost and insights.")
+            return
+
+        cache_key = f"{prefix}_insights_data"
+        sig_key = f"{prefix}_insights_sig"
+        current_sig = (api_key.strip(), agent_id.strip())
+
+        if st.button(
+            "Load / Refresh Agent Cost & Insights",
+            key=f"{prefix}_refresh_insights",
+        ):
+            try:
+                with st.spinner("Fetching agent metadata and session costs..."):
+                    st.session_state[cache_key] = fetch_agent_insights(
+                        api_key.strip(), agent_id.strip()
+                    )
+                    st.session_state[sig_key] = current_sig
+            except Exception as exc:
+                st.error(f"Could not fetch agent insights: {exc}")
+
+        if st.session_state.get(sig_key) == current_sig and cache_key in st.session_state:
+            render_agent_insights_panel(st.session_state[cache_key])

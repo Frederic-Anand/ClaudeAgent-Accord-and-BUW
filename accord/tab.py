@@ -19,6 +19,7 @@ from run_agent import (
 from ui_shared import (
     format_size,
     init_tab_env_state,
+    render_agent_insights_expander,
     render_agent_result,
     render_env_credentials_panel,
     render_messages_result,
@@ -391,3 +392,7 @@ def render_accord_tab() -> None:
         last_agent: AgentRunResult | None = st.session_state.get(f"{prefix}_last_agent_result")
         if last_agent is not None:
             render_agent_result(prefix, last_agent, reply_filename="accord_response.md")
+
+    render_agent_insights_expander(
+        prefix, api_key=creds["api_key"], agent_id=creds["agent_id"]
+    )

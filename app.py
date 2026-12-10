@@ -1,4 +1,5 @@
-r"""Multi-tab Streamlit app with completely isolated ACORD and BUW environments.
+r"""Multi-tab Streamlit app with completely isolated ACORD and BUW environments,
+plus an Agent Cost & Insights dashboard.
 
 Run combined UI:
     .\.venv\Scripts\python.exe -m streamlit run app.py
@@ -14,9 +15,10 @@ import streamlit as st
 
 from accord.tab import render_accord_tab
 from buw.tab import render_buw_tab
+from dashboard_tab import render_dashboard_tab
 
 st.set_page_config(
-    page_title="ClaudeConnect — ACORD & BUW",
+    page_title="ClaudeConnect — ACORD, BUW & Insights",
     page_icon="📄",
     layout="wide",
 )
@@ -27,10 +29,15 @@ st.caption(
     "agent/model keys, schemas, document uploaders, and session state."
 )
 
-tab_accord, tab_buw = st.tabs(["ACORD (ACORD 130)", "BUW (Business Underwriting)"])
+tab_accord, tab_buw, tab_dashboard = st.tabs(
+    ["ACORD (ACORD 130)", "BUW (Business Underwriting)", "Agent Cost & Insights"]
+)
 
 with tab_accord:
     render_accord_tab()
 
 with tab_buw:
     render_buw_tab()
+
+with tab_dashboard:
+    render_dashboard_tab()

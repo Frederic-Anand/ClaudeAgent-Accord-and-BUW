@@ -20,6 +20,7 @@ from run_agent import (
 from ui_shared import (
     format_size,
     init_tab_env_state,
+    render_agent_insights_expander,
     render_agent_result,
     render_env_credentials_panel,
     render_messages_result,
@@ -409,3 +410,7 @@ def render_buw_tab() -> None:
         last_msg: MessagesRunResult | None = st.session_state.get(f"{prefix}_last_messages_result")
         if last_msg is not None:
             render_messages_result(prefix, last_msg, download_filename="buw_output.json")
+
+    render_agent_insights_expander(
+        prefix, api_key=creds["api_key"], agent_id=creds["agent_id"]
+    )
