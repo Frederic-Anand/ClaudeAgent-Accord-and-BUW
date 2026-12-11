@@ -566,23 +566,38 @@ def render_agent_insights_panel(insights: AgentInsights) -> None:
 
 def render_agent_insights_expander(prefix: str, *, api_key: str, agent_id: str) -> None:
     """Compact Agent Cost & Insights expander usable inside standalone ACORD/BUW tabs."""
-    with st.expander("Agent Cost & Insights (from .env AGENT_ID)", expanded=False):
-        if not api_key.strip() or not agent_id.strip():
-            st.info("Set `ANTHROPIC_API_KEY` and `AGENT_ID` to view agent cost and insights.")
+    with st.expander("Agent Cost & Insights (defaults to .env AGENT_ID)", expanded=False):
+        input_key = f"{prefix}_insights_agent_input"
+        default_sig_key = f"{prefix}_insights_default_sig"
+        if st.session_state.get(default_sig_key) != agent_id.strip():
+            st.session_state[input_key] = agent_id.strip()
+            st.session_state[default_sig_key] = agent_id.strip()
+
+        col_id, col_btn = st.columns([3, 1])
+        target_agent_id = col_id.text_input(
+            "Agent ID",
+            key=input_key,
+            placeholder="agent_...",
+            help=f"Defaults to .env AGENT_ID ({agent_id or 'not set'}).",
+        ).strip()
+
+        if not api_key.strip() or not target_agent_id:
+            st.info("Set `ANTHROPIC_API_KEY` and enter an `AGENT_ID` to view agent cost and insights.")
             return
 
         cache_key = f"{prefix}_insights_data"
         sig_key = f"{prefix}_insights_sig"
-        current_sig = (api_key.strip(), agent_id.strip())
+        current_sig = (api_key.strip(), target_agent_id)
 
-        if st.button(
-            "Load / Refresh Agent Cost & Insights",
+        if col_btn.button(
+            "Get Cost Details",
             key=f"{prefix}_refresh_insights",
+            use_container_width=True,
         ):
             try:
-                with st.spinner("Fetching agent metadata and session costs..."):
+                with st.spinner(f"Fetching cost & insights for {target_agent_id}..."):
                     st.session_state[cache_key] = fetch_agent_insights(
-                        api_key.strip(), agent_id.strip()
+                        api_key.strip(), target_agent_id
                     )
                     st.session_state[sig_key] = current_sig
             except Exception as exc:
