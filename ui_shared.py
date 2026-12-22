@@ -8,6 +8,7 @@ import zipfile
 from collections.abc import Sequence
 from pathlib import Path
 
+import anthropic
 import streamlit as st
 
 from run_agent import (
@@ -16,6 +17,8 @@ from run_agent import (
     AgentRunResult,
     DownloadedOutput,
     MessagesRunResult,
+    archive_agent_session,
+    continue_agent_session,
     fetch_agent_insights,
     get_agent_model,
     list_agents,
@@ -376,7 +379,7 @@ def render_agent_result(
         head_r.download_button(
             label="Download All (.zip)",
             data=_build_outputs_zip(result.output_files),
-            file_name=f"{prefix}_outputs.zip",
+            file_name="Agent_Output.zip",
             mime="application/zip",
             key=f"{prefix}_dl_all_{result.session_id}",
             use_container_width=True,
@@ -410,7 +413,9 @@ def render_agent_result(
 
     with st.expander("Session & Upload Details"):
         st.write(f"**Session ID:** `{result.session_id}`")
+        st.write(f"**Session Status:** `{'open (idle)' if result.session_open else 'archived'}`")
         st.write(f"**Stop reason:** `{result.stop_reason}`")
+        st.write(f"**Turns completed:** `{len(result.turns) or 1}`")
         st.write("**Mounted input files:**")
         for item in result.uploaded_files:
             st.write(
@@ -421,6 +426,133 @@ def render_agent_result(
             st.write("**Tool events:**")
             for ev in result.tool_events:
                 st.write(f"- `{ev}`")
+
+    if len(result.turns) > 1:
+        with st.expander(f"Conversation History ({len(result.turns)} turns)", expanded=False):
+            for idx, (turn_prompt, turn_reply) in enumerate(result.turns, start=1):
+                st.markdown(f"**Turn {idx} — Prompt:**")
+                st.code(turn_prompt)
+                st.markdown(f"**Turn {idx} — Reply:**")
+                st.markdown(turn_reply or "_(no text reply)_")
+                if idx < len(result.turns):
+                    st.divider()
+
+
+def archive_previous_open_session(prefix: str, api_key: str) -> None:
+    """Archive any previously open session for this tab before starting a new run."""
+    prev: AgentRunResult | None = st.session_state.get(f"{prefix}_last_agent_result")
+    if prev is not None and prev.session_open and api_key.strip():
+        try:
+            archive_agent_session(api_key.strip(), prev.session_id)
+        except Exception:
+            pass
+        prev.session_open = False
+
+
+def render_agent_followup_panel(
+    prefix: str,
+    result: AgentRunResult,
+    *,
+    api_key: str,
+    auto_approve: bool = False,
+) -> None:
+    """Render interactive multi-turn follow-up refinement controls for an open session."""
+    if not result.session_open:
+        return
+
+    st.divider()
+    st.subheader("Interactive Multi-Turn Refinement")
+    st.caption(
+        f"Session `{result.session_id}` is open (`idle`). All uploaded files in "
+        "`/mnt/session/uploads/` and prior outputs in `/mnt/session/outputs/` remain "
+        "available for targeted edits."
+    )
+
+    followup_key = f"{prefix}_followup_prompt"
+    if st.session_state.pop(f"{prefix}_clear_followup", False):
+        st.session_state[followup_key] = ""
+
+    followup_text = st.text_area(
+        f"Follow-up edit instruction (Turn {len(result.turns) + 1})",
+        key=followup_key,
+        height=100,
+        placeholder=(
+            "e.g. Update class code 8810 payroll in result.json to 450000 and regenerate "
+            "all outputs in /mnt/session/outputs/."
+        ),
+    )
+
+    col_send, col_close = st.columns([3, 1])
+    send_clicked = col_send.button(
+        "Send Follow-up Refinement",
+        type="primary",
+        use_container_width=True,
+        disabled=not api_key.strip(),
+        key=f"{prefix}_send_followup_btn",
+    )
+    close_clicked = col_close.button(
+        "Close & Archive Session",
+        use_container_width=True,
+        disabled=not api_key.strip(),
+        key=f"{prefix}_close_session_btn",
+    )
+
+    if close_clicked:
+        try:
+            archive_agent_session(api_key.strip(), result.session_id)
+            result.session_open = False
+            st.session_state[f"{prefix}_last_agent_result"] = result
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Could not archive session: {exc}")
+
+    if send_clicked:
+        if not followup_text.strip():
+            st.warning("Enter a follow-up edit instruction first.")
+            return
+        with st.status(
+            f"Running Turn {len(result.turns) + 1} on session {result.session_id}...",
+            expanded=True,
+        ) as box:
+            status_line = st.empty()
+            tool_log_box = st.empty()
+            live_reply_box = st.empty()
+            chunks: list[str] = []
+            tools: list[str] = []
+
+            def on_status(msg: str) -> None:
+                status_line.info(msg)
+
+            def on_tool(msg: str) -> None:
+                tools.append(msg)
+                tool_log_box.caption("Tool activity: " + " | ".join(tools))
+
+            def on_text(chunk: str) -> None:
+                chunks.append(chunk)
+                live_reply_box.markdown("".join(chunks))
+
+            try:
+                updated = continue_agent_session(
+                    api_key=api_key.strip(),
+                    session_id=result.session_id,
+                    prompt=followup_text,
+                    previous_result=result,
+                    auto_approve=auto_approve,
+                    on_status=on_status,
+                    on_text=on_text,
+                    on_tool_use=on_tool,
+                )
+                st.session_state[f"{prefix}_last_agent_result"] = updated
+                st.session_state[f"{prefix}_clear_followup"] = True
+                box.update(
+                    label=f"Turn {len(updated.turns)} completed in {updated.elapsed_seconds:.1f}s",
+                    state="complete",
+                    expanded=False,
+                )
+                st.rerun()
+            except (ValueError, RuntimeError, anthropic.APIError) as exc:
+                box.update(label="Follow-up turn failed", state="error", expanded=True)
+                st.error(f"Error: {exc}")
 
 
 def _format_dt(dt: object) -> str:

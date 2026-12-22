@@ -106,6 +106,8 @@ class AgentRunResult:
     cost_usd: float | None = None
     input_tokens: int = 0
     output_tokens: int = 0
+    session_open: bool = False
+    turns: list[tuple[str, str]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -479,6 +481,105 @@ def download_session_outputs(
     return list(saved.values())
 
 
+def _retrieve_session_metrics(
+    client: anthropic.Anthropic, session_id: str
+) -> tuple[float | None, int, int]:
+    """Fetch cumulative cost (USD) and token counts from a Managed Agent session."""
+    cost_usd: float | None = None
+    in_tok = 0
+    out_tok = 0
+    try:
+        refreshed = client.beta.sessions.retrieve(session_id)
+        usage = getattr(refreshed, "usage", None)
+        if usage is not None:
+            in_tok = int(getattr(usage, "input_tokens", 0) or 0)
+            out_tok = int(getattr(usage, "output_tokens", 0) or 0)
+            list_cost = getattr(usage, "list_cost", None)
+            if list_cost is not None and getattr(list_cost, "amount", None) is not None:
+                cost_usd = float(Decimal(str(list_cost.amount)) / Decimal(100))
+    except Exception:
+        pass
+    return cost_usd, in_tok, out_tok
+
+
+def archive_agent_session(api_key: str, session_id: str) -> None:
+    """Archive an open Managed Agent session."""
+    if not api_key or not session_id:
+        return
+    client = anthropic.Anthropic(api_key=api_key)
+    client.beta.sessions.archive(session_id)
+
+
+def continue_agent_session(
+    *,
+    api_key: str,
+    session_id: str,
+    prompt: str,
+    previous_result: AgentRunResult | None = None,
+    auto_approve: bool = False,
+    output_dir: Path | None = None,
+    on_status: Callable[[str], None] | None = None,
+    on_text: Callable[[str], None] | None = None,
+    on_tool_use: Callable[[str], None] | None = None,
+) -> AgentRunResult:
+    """Send a follow-up refinement message to an existing idle Managed Agent session."""
+    if not api_key:
+        raise ValueError("Missing required configuration: ANTHROPIC_API_KEY")
+    if not session_id:
+        raise ValueError("Session ID is required for follow-up refinement.")
+    clean_prompt = (prompt or "").strip()
+    if not clean_prompt:
+        raise ValueError("Follow-up instruction cannot be empty.")
+
+    started = time.perf_counter()
+    client = anthropic.Anthropic(api_key=api_key)
+
+    if on_status:
+        on_status(f"Sending follow-up instruction to session ({session_id})...")
+
+    reply, tool_events, stop_reason = _stream_session_turn(
+        client=client,
+        session_id=session_id,
+        prompt=clean_prompt,
+        auto_approve=auto_approve,
+        on_text=on_text,
+        on_tool_use=on_tool_use,
+    )
+
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "response.md").write_text(reply, encoding="utf-8")
+
+    if on_status:
+        on_status("Refreshing output files from /mnt/session/outputs/...")
+    output_files = download_session_outputs(
+        client=client,
+        session_id=session_id,
+        out_dir=output_dir,
+        on_status=on_status,
+    )
+
+    cost_usd, in_tok, out_tok = _retrieve_session_metrics(client, session_id)
+    prev_turns = list(previous_result.turns) if previous_result else []
+    prev_uploads = list(previous_result.uploaded_files) if previous_result else []
+    prev_tools = list(previous_result.tool_events) if previous_result else []
+
+    return AgentRunResult(
+        session_id=session_id,
+        reply=reply,
+        uploaded_files=prev_uploads,
+        output_files=output_files,
+        tool_events=prev_tools + tool_events,
+        stop_reason=stop_reason,
+        elapsed_seconds=time.perf_counter() - started,
+        cost_usd=cost_usd,
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        session_open=True,
+        turns=prev_turns + [(clean_prompt, reply)],
+    )
+
+
 def run_agent_with_uploads(
     *,
     api_key: str,
@@ -569,24 +670,16 @@ def run_agent_with_uploads(
             on_status=on_status,
         )
 
-        try:
-            refreshed = client.beta.sessions.retrieve(session.id)
-            usage = getattr(refreshed, "usage", None)
-            if usage is not None:
-                session_input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
-                session_output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
-                list_cost = getattr(usage, "list_cost", None)
-                if list_cost is not None and getattr(list_cost, "amount", None) is not None:
-                    session_cost_usd = float(Decimal(str(list_cost.amount)) / Decimal(100))
-        except Exception:
-            pass
+        session_cost_usd, session_input_tokens, session_output_tokens = (
+            _retrieve_session_metrics(client, session.id)
+        )
     finally:
         if not keep_session:
             try:
                 client.beta.sessions.archive(session.id)
             except Exception:
                 pass
-        if cleanup_uploaded_files:
+        if cleanup_uploaded_files and not keep_session:
             for item in uploaded_files:
                 try:
                     client.beta.files.delete(item.file_id)
@@ -604,6 +697,8 @@ def run_agent_with_uploads(
         cost_usd=session_cost_usd,
         input_tokens=session_input_tokens,
         output_tokens=session_output_tokens,
+        session_open=keep_session,
+        turns=[(effective_prompt, reply)],
     )
 
 

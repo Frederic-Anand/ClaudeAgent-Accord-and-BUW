@@ -17,8 +17,10 @@ from run_agent import (
     run_messages_with_schema,
 )
 from ui_shared import (
+    archive_previous_open_session,
     format_size,
     init_tab_env_state,
+    render_agent_followup_panel,
     render_agent_insights_expander,
     render_agent_result,
     render_env_credentials_panel,
@@ -194,7 +196,10 @@ def render_accord_tab() -> None:
                 "Auto-approve tool calls", value=False, key=f"{prefix}_auto_approve"
             )
             keep_session = o2.checkbox(
-                "Keep session after run", value=False, key=f"{prefix}_keep_session"
+                "Keep session open for follow-up refinement",
+                value=True,
+                key=f"{prefix}_keep_session",
+                help="Leaves the session idle after completion so you can send follow-up edit instructions.",
             )
             cleanup_files = o3.checkbox(
                 "Delete uploaded input files", value=False, key=f"{prefix}_cleanup_files_agent"
@@ -360,6 +365,7 @@ def render_accord_tab() -> None:
                     live_reply_box.markdown("".join(chunks))
 
                 try:
+                    archive_previous_open_session(prefix, creds["api_key"])
                     agent_res = run_agent_with_uploads(
                         api_key=creds["api_key"],
                         agent_id=creds["agent_id"],
@@ -392,6 +398,12 @@ def render_accord_tab() -> None:
         last_agent: AgentRunResult | None = st.session_state.get(f"{prefix}_last_agent_result")
         if last_agent is not None:
             render_agent_result(prefix, last_agent, reply_filename="accord_response.md")
+            render_agent_followup_panel(
+                prefix,
+                last_agent,
+                api_key=creds["api_key"],
+                auto_approve=auto_approve,
+            )
 
     render_agent_insights_expander(
         prefix, api_key=creds["api_key"], agent_id=creds["agent_id"]
